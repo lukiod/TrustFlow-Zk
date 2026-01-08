@@ -1,0 +1,6 @@
+flwr[simulation]
+tensorflow
+pandas
+numpy
+scikit-learn
+matplotlib

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+data/*.csv
+simulation_results.png
+venv/
+.env
