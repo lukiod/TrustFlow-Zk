@@ -1,0 +1,1284 @@
+Loaded notebook with 26 cells.
+
+--- Cell 1 matches keywords ---
+# ==============================================================================
+# Step 0: Initialize Simulated Blockchain Ledgers
+# ==============================================================================
+# In a real system, these would be smart contracts on a blockchain.
+# For this research paper, we simulate them as Pandas DataFrames to demonstrate
+# the structure and flow of the audit trail.
+
+import pandas as pd
+import hashlib
+from time import time
+import json
+import sys
+
+# Represents the ModelRegistry smart contract
+df_model_registry = pd.DataFrame(columns=[
+    "version_id",
+    "federated_round",
+    "model_weights_hash_ipfs", # Simulating an IPFS CID for the model weights
+    "timestamp"
+])
+
+# Represents the InferenceLog smart contract
+df_inference_log = pd.DataFrame(columns=[
+    "inference_id",
+    "model_version_used",
+    "input_data_hash",
+    "prediction_output",
+    "explanation_hash_ipfs", # Simulating an IPFS CID for the explanation image
+    "zk_proof_hash",
+    "timestamp"
+])
+
+# Represents the FeedbackLog smart contract
+df_feedback_log = pd.DataFrame(columns=[
+    "feedback_id",
+    "for_inference_id",
+    "clinician_id",
+    "is_prediction_correct",
+    "feedback_text",
+    "timestamp"
+])
+
+print("✅ Initialized Pandas DataFrames as simulated blockchain ledgers.")
+------------------------------
+
+--- Cell 2 matches keywords ---
+def load_and_preprocess_data(dataset_name='heart_disease'):
+    """
+    Loads, preprocesses, and prepares the specified dataset.
+    
+    Args:
+        dataset_name (str): 'heart_disease' or 'breast_cancer'.
+        
+    Returns:
+        A tuple of (features, labels).
+    """
+    if dataset_name == 'heart_disease':
+        # Load the Heart Disease dataset from the Kaggle path
+        df = pd.read_csv('/kaggle/input/heart-disease-dataset/heart.csv')
+        
+        # Separate features (X) and target (y)
+        X = df.drop('target', axis=1)
+        y = df['target']
+        
+    elif dataset_name == 'breast_cancer':
+        # Load the Breast Cancer dataset from the Kaggle path
+        df = pd.read_csv('/kaggle/input/breast-cancer-wisconsin-data/data.csv')
+        
+        # Drop unnecessary columns
+        df = df.drop(['id', 'Unnamed: 32'], axis=1)
+        
+        # Encode the 'diagnosis' column (M=1, B=0)
+        label_encoder = LabelEncoder()
+        df['diagnosis'] = label_encoder.fit_transform(df['diagnosis'])
+        
+        # Separate features (X) and target (y)
+        X = df.drop('diagnosis', axis=1)
+        y = df['diagnosis']
+        
+    else:
+        raise ValueError("Invalid dataset_name. Choose 'heart_disease' or 'breast_cancer'.")
+
+    # --- Min-Max Normalization (as specified in the paper) ---
+    scaler = MinMaxScaler()
+    X_scaled = scaler.fit_transform(X)
+    
+    print(f"Dataset: {dataset_name}")
+    print(f"Original feature shape: {X.shape}")
+    
+    return X_scaled, y.values
+
+# --- Load the Heart Disease Data ---
+X_hd, y_hd = load_and_preprocess_data(dataset_name='heart_disease')
+
+# --- Load the Breast Cancer Data ---
+X_bc, y_bc = load_and_preprocess_data(dataset_name='breast_cancer')
+------------------------------
+
+--- Cell 3 matches keywords ---
+def select_features(X, y, num_features=10):
+    """
+    Selects the best features using the chi-squared test.
+    
+    Args:
+        X (np.array): Feature data.
+        y (np.array): Label data.
+        num_features (int): The number of top features to select.
+        
+    Returns:
+        The transformed feature set with only the selected features.
+    """
+    # SelectKBest removes all but the k highest scoring features
+    selector = SelectKBest(score_func=chi2, k=num_features)
+    X_new = selector.fit_transform(X, y)
+    
+    print(f"Feature selection complete. New feature shape: {X_new.shape}\n")
+    return X_new
+
+# Select features for both datasets
+# Let's select 10 features for Heart Disease and 15 for Breast Cancer as an example
+X_hd_selected = select_features(X_hd, y_hd, num_features=10)
+X_bc_selected = select_features(X_bc, y_bc, num_features=15)
+------------------------------
+
+--- Cell 4 matches keywords ---
+NUM_CLIENTS = 20 # As specified in the paper
+
+# --- Load and select features for the chosen dataset ---
+# Use this block for the Heart Disease dataset
+X, y = load_and_preprocess_data(dataset_name='heart_disease')
+X_selected = select_features(X, y, num_features=10)
+
+# Use this block for the Breast Cancer dataset
+# X, y = load_and_preprocess_data(dataset_name='breast_cancer')
+# X_selected = select_features(X, y, num_features=15)
+
+
+# --- 1. Create a centralized test set for the server ---
+# We split the data into a training set and a final test set
+X_train_main, X_test_server, y_train_main, y_test_server = train_test_split(
+    X_selected, y, test_size=0.1, random_state=42
+)
+
+# --- 2. Partition the TRAINING data among the clients ---
+def partition_data(X, y, num_clients):
+    client_data = []
+    partition_size = len(X) // num_clients
+    
+    for i in range(num_clients):
+        start = i * partition_size
+        end = start + partition_size
+        
+        X_client = X[start:end]
+        y_client = y[start:end]
+        
+        # Each client splits its own data into train and test for local evaluation
+        X_train, X_test, y_train, y_test = train_test_split(X_client, y_client, test_size=0.2, random_state=42)
+        client_data.append(((X_train, y_train), (X_test, y_test)))
+        
+    return client_data
+
+client_partitions = partition_data(X_train_main, y_train_main, NUM_CLIENTS)
+
+print(f"Server test set shape: {X_test_server.shape}")
+(x_train_0, y_train_0), (x_test_0, y_test_0) = client_partitions[0]
+print(f"Client 0 training data shape: {x_train_0.shape}")
+
+# Get the input shape from the data
+input_shape = X_selected.shape[1]
+------------------------------
+
+--- Cell 5 matches keywords ---
+def create_model(input_shape):
+    """
+    Creates and compiles a Keras model.
+    """
+    model = Sequential([
+        Input(shape=(input_shape,)),
+        Dense(32, activation='relu'),
+        Dense(16, activation='relu'),
+        Dense(1, activation='sigmoid') # Sigmoid for binary classification
+    ])
+    
+    model.compile(optimizer='adam',
+                  loss='binary_crossentropy',
+                  metrics=['accuracy'])
+    
+    return model
+
+# Get the input shape from the first client's data
+input_shape = client_partitions[0][0][0].shape[1]
+model = create_model(input_shape)
+model.summary()
+------------------------------
+
+--- Cell 7 matches keywords ---
+# --- Define the Server-Side Evaluation Function ---
+def get_evaluate_fn(test_data):
+    """
+    Return an evaluation function for server-side evaluation.
+    """
+    x_test, y_test = test_data
+
+    def evaluate(server_round: int, parameters: fl.common.NDArrays, config: dict):
+        model = create_model(input_shape)  # Create a new model instance
+        model.set_weights(parameters)  # Set weights to the aggregated global model
+        loss, accuracy = model.evaluate(x_test, y_test, verbose=0)
+        return loss, {"accuracy": accuracy}
+
+    return evaluate
+
+
+# --- Define the Federated Averaging Strategy ---
+strategy = fl.server.strategy.FedAvg(
+    fraction_fit=0.2,
+    fraction_evaluate=0.2, # We can still have clients evaluate, but the server's evaluation is our main metric
+    min_fit_clients=4,
+    min_evaluate_clients=4,
+    min_available_clients=NUM_CLIENTS,
+    evaluate_fn=get_evaluate_fn((X_test_server, y_test_server)),  # <--- Pass the function here
+)
+
+# Function to create a client for the simulation
+def client_fn(cid: str) -> FlowerClient:
+    """Create a Flower client instance."""
+    (train_data, test_data) = client_partitions[int(cid)]
+    model = create_model(input_shape)
+    return FlowerClient(cid, model, train_data, test_data)
+
+# --- Start the Simulation ---
+NUM_ROUNDS = 100
+
+history = fl.simulation.start_simulation(
+    client_fn=client_fn,
+    num_clients=NUM_CLIENTS,
+    config=fl.server.ServerConfig(num_rounds=NUM_ROUNDS),
+    strategy=strategy,
+    client_resources={"num_cpus": 1, "num_gpus": 0.0},
+)
+
+print("\n--- Federated Training Complete ---")
+
+# --- Access the CORRECT History Object ---
+# The results from `evaluate_fn` are stored in the 'centralized' metrics.
+# This gives us one loss and accuracy value per round for the global model.
+print("\nGlobal Model Loss History:", history.losses_centralized)
+print("\nGlobal Model Accuracy History:", history.metrics_centralized['accuracy'])
+
+# You can also plot the results for better visualization
+import matplotlib.pyplot as plt
+
+rounds, accuracy = zip(*history.metrics_centralized['accuracy'])
+plt.plot(rounds, accuracy)
+plt.title('Global Model Accuracy over Federated Rounds')
+plt.xlabel('Round')
+plt.ylabel('Accuracy')
+plt.grid(True)
+plt.show()
+------------------------------
+
+--- Cell 8 matches keywords ---
+from sklearn.metrics import precision_score, recall_score, f1_score
+
+# This function will replace the previous evaluation function
+def get_evaluate_fn_full_metrics(test_data):
+    """
+    Return an evaluation function for server-side evaluation with comprehensive metrics.
+    """
+    x_test, y_test = test_data
+
+    def evaluate(server_round: int, parameters: fl.common.NDArrays, config: dict):
+        # Create a new model instance for evaluation
+        model = create_model(input_shape)  
+        
+        # Set the weights to the aggregated global model parameters
+        model.set_weights(parameters)  
+        
+        # Evaluate the model on the server's held-out test set
+        loss, accuracy = model.evaluate(x_test, y_test, verbose=0)
+        
+        # Get predictions to calculate other metrics
+        # model.predict gives probabilities, so we threshold at 0.5 for binary classification
+        y_pred_probs = model.predict(x_test, verbose=0)
+        y_pred = (y_pred_probs > 0.5).astype("int32")
+        
+        # Calculate precision, recall, and F1-score
+        precision = precision_score(y_test, y_pred, zero_division=0)
+        recall = recall_score(y_test, y_pred, zero_division=0)
+        f1 = f1_score(y_test, y_pred, zero_division=0)
+        
+        print(f"Round {server_round} - Accuracy: {accuracy:.4f}, Precision: {precision:.4f}, Recall: {recall:.4f}, F1: {f1:.4f}")
+        
+        # Return all metrics in a dictionary
+        return loss, {"accuracy": accuracy, "precision": precision, "recall": recall, "f1_score": f1}
+
+    return evaluate
+------------------------------
+
+--- Cell 9 matches keywords ---
+import hashlib
+import json
+from time import time
+
+class SimpleBlockchain:
+    def __init__(self):
+        self.chain = []
+        # Create the genesis block (the very first block in the chain)
+        self.create_block(proof=1, previous_hash='0', data="Genesis Block: Federated Model Initialized")
+
+    def create_block(self, proof, previous_hash, data):
+        """
+        Creates a new block and adds it to the chain.
+        
+        Args:
+            proof (int): A proof of work or consensus value. We'll use the round number.
+            previous_hash (str): The hash of the previous block in the chain.
+            data (dict): The data to be stored (e.g., model update metadata).
+        """
+        block = {
+            'index': len(self.chain) + 1,
+            'timestamp': time(),
+            'data': data,
+            'proof': proof,
+            'previous_hash': previous_hash
+        }
+        self.chain.append(block)
+        return block
+
+    def get_previous_block(self):
+        """Returns the last block in the chain."""
+        return self.chain[-1]
+
+    @staticmethod
+    def hash(block):
+        """
+        Creates a SHA-256 hash of a Block.
+        """
+        # We must make sure that the Dictionary is Ordered, or we'll have inconsistent hashes
+        block_string = json.dumps(block, sort_keys=True).encode()
+        return hashlib.sha256(block_string).hexdigest()
+
+print("SimpleBlockchain class defined.")
+------------------------------
+
+--- Cell 10 matches keywords ---
+# The Honest Client class remains the same.
+class HonestFlowerClient(fl.client.NumPyClient):
+    def __init__(self, cid, model, train_data, test_data, blockchain):
+        self.cid = cid
+        self.model = model
+        self.x_train, self.y_train = train_data
+        self.x_test, self.y_test = test_data
+        self.blockchain = blockchain
+
+    def get_parameters(self, config):
+        return self.model.get_weights()
+
+    def set_parameters(self, parameters):
+        self.model.set_weights(parameters)
+
+    def fit(self, parameters, config):
+        self.set_parameters(parameters)
+        history = self.model.fit(self.x_train, self.y_train, epochs=5, batch_size=32, verbose=0)
+        local_accuracy = history.history['accuracy'][-1]
+        
+        # This part now works because the strategy sends 'server_round'
+        current_round = config["server_round"]
+        
+        previous_block = self.blockchain.get_previous_block()
+        previous_hash = self.blockchain.hash(previous_block)
+        
+        update_data = {
+            "author_client_id": self.cid,
+            "round_number": current_round,
+            "num_training_examples": len(self.x_train),
+            "local_accuracy": local_accuracy
+        }
+        
+        self.blockchain.create_block(proof=current_round, previous_hash=previous_hash, data=update_data)
+        
+        return self.model.get_weights(), len(self.x_train), {}
+
+    def evaluate(self, parameters, config):
+        self.set_parameters(parameters)
+        loss, accuracy = self.model.evaluate(self.x_test, self.y_test, verbose=0)
+        return float(loss), len(self.x_test), {"accuracy": float(accuracy)}
+
+
+# The Malicious Client class with the fix for the read-only error.
+class MaliciousFlowerClient(HonestFlowerClient):
+    def __init__(self, cid, model, train_data, test_data, blockchain, corruption_fraction=0.5):
+        super().__init__(cid, model, train_data, test_data, blockchain)
+        self.corruption_fraction = corruption_fraction
+        
+        # <<< FIX #2: Make a writable copy of the labels before modifying them >>>
+        self.y_train = self.y_train.copy()
+        
+        num_to_flip = int(len(self.y_train) * self.corruption_fraction)
+        indices_to_flip = np.random.choice(len(self.y_train), size=num_to_flip, replace=False)
+        
+        print(f"[Client {self.cid} is MALICIOUS] Flipping {num_to_flip} labels.")
+        
+        # Now this operation will succeed
+        self.y_train[indices_to_flip] = 1 - self.y_train[indices_to_flip]
+------------------------------
+
+--- Cell 12 matches keywords ---
+# ==============================================================================
+# Step 1: All Imports
+# ==============================================================================
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Input
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler, LabelEncoder
+from sklearn.feature_selection import SelectKBest, chi2
+from sklearn.metrics import precision_score, recall_score, f1_score
+import matplotlib.pyplot as plt
+import json
+import hashlib
+from time import time
+import flwr as fl
+import ray
+
+# ==============================================================================
+# Step 2: Data Loading and Helper Functions
+# ==============================================================================
+
+def load_and_preprocess_data(dataset_name='heart_disease'):
+    if dataset_name == 'heart_disease':
+        df = pd.read_csv('/kaggle/input/heart-disease-dataset/heart.csv')
+        X = df.drop('target', axis=1)
+        y = df['target']
+    elif dataset_name == 'breast_cancer':
+        df = pd.read_csv('/kaggle/input/breast-cancer-wisconsin-data/data.csv')
+        df = df.drop(['id', 'Unnamed: 32'], axis=1)
+        label_encoder = LabelEncoder()
+        df['diagnosis'] = label_encoder.fit_transform(df['diagnosis'])
+        X = df.drop('diagnosis', axis=1)
+        y = df['diagnosis']
+    else:
+        raise ValueError("Invalid dataset_name.")
+    scaler = MinMaxScaler()
+    X_scaled = scaler.fit_transform(X)
+    print(f"Loaded and preprocessed {dataset_name} dataset.")
+    return X_scaled, y.values
+
+def select_features(X, y, num_features=10):
+    selector = SelectKBest(score_func=chi2, k=num_features)
+    X_new = selector.fit_transform(X, y)
+    print(f"Selected {num_features} features. New shape: {X_new.shape}")
+    return X_new
+
+def create_model(input_shape):
+    model = Sequential([
+        Input(shape=(input_shape,)),
+        Dense(32, activation='relu'),
+        Dense(16, activation='relu'),
+        Dense(1, activation='sigmoid')
+    ])
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['accuracy'])
+    return model
+
+# ==============================================================================
+# Step 3: Blockchain Class
+# ==============================================================================
+
+class SimpleBlockchain:
+    def __init__(self):
+        self.chain = []
+        self.create_block(proof=1, previous_hash='0', data="Genesis Block")
+    def create_block(self, proof, previous_hash, data):
+        block = {'index': len(self.chain) + 1, 'timestamp': time(), 'data': data,
+                 'proof': proof, 'previous_hash': previous_hash}
+        self.chain.append(block)
+        return block
+    def get_previous_block(self):
+        return self.chain[-1]
+    @staticmethod
+    def hash(block):
+        block_string = json.dumps(block, sort_keys=True).encode()
+        return hashlib.sha256(block_string).hexdigest()
+
+# ==============================================================================
+# Step 4: Client Classes (with the fix inside the Malicious Client)
+# ==============================================================================
+
+class HonestFlowerClient(fl.client.NumPyClient):
+    def __init__(self, cid, model, train_data, test_data, blockchain):
+        self.cid = cid
+        self.model = model
+        self.x_train, self.y_train = train_data
+        self.x_test, self.y_test = test_data
+        self.blockchain = blockchain
+    def get_parameters(self, config):
+        return self.model.get_weights()
+    def set_parameters(self, parameters):
+        self.model.set_weights(parameters)
+    def fit(self, parameters, config):
+        self.set_parameters(parameters)
+        history = self.model.fit(self.x_train, self.y_train, epochs=5, batch_size=32, verbose=0)
+        local_accuracy = history.history['accuracy'][-1]
+        current_round = config["server_round"]
+        previous_block = self.blockchain.get_previous_block()
+        previous_hash = self.blockchain.hash(previous_block)
+        update_data = {"author_client_id": self.cid, "round_number": current_round,
+                       "num_training_examples": len(self.x_train), "local_accuracy": local_accuracy}
+        self.blockchain.create_block(proof=current_round, previous_hash=previous_hash, data=update_data)
+        return self.model.get_weights(), len(self.x_train), {}
+    def evaluate(self, parameters, config):
+        self.set_parameters(parameters)
+        loss, accuracy = self.model.evaluate(self.x_test, self.y_test, verbose=0)
+        return float(loss), len(self.x_test), {"accuracy": float(accuracy)}
+
+class MaliciousFlowerClient(HonestFlowerClient):
+    def __init__(self, cid, model, train_data, test_data, blockchain, corruption_fraction=0.8):
+        # Call the parent constructor
+        super().__init__(cid, model, train_data, test_data, blockchain)
+        
+        # <<< ROBUST FIX: The y_train passed here is ALREADY a writable copy >>>
+        # We still perform the copy for safety, but the main fix is in data partitioning.
+        self.y_train = self.y_train.copy()
+        
+        num_to_flip = int(len(self.y_train) * corruption_fraction)
+        indices_to_flip = np.random.choice(len(self.y_train), size=num_to_flip, replace=False)
+        print(f"[Client {self.cid} is MALICIOUS] Flipping {num_to_flip} of its {len(self.y_train)} labels.")
+        self.y_train[indices_to_flip] = 1 - self.y_train[indices_to_flip]
+
+# ==============================================================================
+# Step 5: Data Partitioning with the Fix
+# ==============================================================================
+
+def partition_data(X, y, num_clients):
+    client_data = []
+    partition_size = len(X) // num_clients
+    for i in range(num_clients):
+        start = i * partition_size
+        end = start + partition_size
+        X_client = X[start:end]
+        y_client = y[start:end]
+        
+        X_train, X_test, y_train, y_test = train_test_split(X_client, y_client, test_size=0.2, random_state=42)
+        
+        # <<< MAIN FIX IS HERE: Ensure data passed to clients is a writable copy >>>
+        # This prevents the "read-only" error for all clients.
+        client_data.append(((X_train.copy(), y_train.copy()), (X_test.copy(), y_test.copy())))
+        
+    return client_data
+
+# ==============================================================================
+# Step 6: Main Simulation Logic
+# ==============================================================================
+
+# --- 1. Prepare Data and Get Input Shape ---
+X, y = load_and_preprocess_data(dataset_name='heart_disease')
+X_selected = select_features(X, y, num_features=10)
+input_shape = X_selected.shape[1]
+
+X_train_main, X_test_server, y_train_main, y_test_server = train_test_split(
+    X_selected, y, test_size=0.2, random_state=42)
+
+# Partition data using the corrected function
+client_partitions = partition_data(X_train_main, y_train_main, 20)
+
+# --- 2. Instantiate Blockchain ---
+blockchain = SimpleBlockchain()
+
+# --- 3. Define Client Creation Function ---
+NUM_MALICIOUS_CLIENTS = 4
+malicious_client_ids = [str(i) for i in range(NUM_MALICIOUS_CLIENTS)]
+def client_fn(cid: str) -> fl.client.Client:
+    (train_data, test_data) = client_partitions[int(cid)]
+    model = create_model(input_shape)
+    client_class = MaliciousFlowerClient if cid in malicious_client_ids else HonestFlowerClient
+    return client_class(cid, model, train_data, test_data, blockchain).to_client()
+
+# --- 4. Define Config and Evaluation Functions ---
+def fit_config(server_round: int):
+    return {"server_round": server_round}
+
+def get_evaluate_fn_full_metrics(test_data):
+    x_test, y_test = test_data
+    def evaluate(server_round: int, parameters: fl.common.NDArrays, config: dict):
+        model = create_model(input_shape)
+        model.set_weights(parameters)
+        loss, accuracy = model.evaluate(x_test, y_test, verbose=0)
+        y_pred = (model.predict(x_test, verbose=0) > 0.5).astype("int32")
+        precision = precision_score(y_test, y_pred, zero_division=0)
+        recall = recall_score(y_test, y_pred, zero_division=0)
+        f1 = f1_score(y_test, y_pred, zero_division=0)
+        print(f"Round {server_round}: Accuracy={accuracy:.4f}, F1={f1:.4f}")
+        return loss, {"accuracy": accuracy, "precision": precision, "recall": recall, "f1_score": f1}
+    return evaluate
+
+# --- 5. Define Strategy ---
+strategy = fl.server.strategy.FedAvg(
+    fraction_fit=0.2,
+    fraction_evaluate=0.2,
+    min_fit_clients=4,
+    min_evaluate_clients=4,
+    min_available_clients=20,
+    evaluate_fn=get_evaluate_fn_full_metrics((X_test_server, y_test_server)),
+    on_fit_config_fn=fit_config,
+)
+
+# --- 6. Start Simulation ---
+NUM_ROUNDS = 50
+if ray.is_initialized():
+    ray.shutdown()
+
+history = fl.simulation.start_simulation(
+    client_fn=client_fn,
+    num_clients=20,
+    config=fl.server.ServerConfig(num_rounds=NUM_ROUNDS),
+    strategy=strategy,
+    client_resources={"num_cpus": 1, "num_gpus": 0.0},
+)
+
+# --- 7. Analyze Results ---
+print("\n--- Simulation Complete ---")
+print("\n--- Final Blockchain State (last 5 blocks) ---")
+for block in blockchain.chain[-5:]:
+    print(json.dumps(block, indent=2, sort_keys=True))
+
+rounds, accuracy = zip(*history.metrics_centralized['accuracy'])
+_, f1 = zip(*history.metrics_centralized['f1_score'])
+
+plt.figure(figsize=(10, 5))
+plt.plot(rounds, accuracy, label='Global Accuracy')
+plt.plot(rounds, f1, label='Global F1-Score', linestyle='--')
+plt.title('Model Performance with Malicious Clients')
+plt.xlabel('Round')
+plt.ylabel('Score')
+plt.legend()
+plt.grid(True)
+plt.show()
+------------------------------
+
+--- Cell 13 matches keywords ---
+!pip install -q shap
+------------------------------
+
+--- Cell 14 matches keywords ---
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Dense, Input
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.feature_selection import SelectKBest, chi2
+import matplotlib.pyplot as plt
+import json
+import hashlib
+from time import time
+import flwr as fl
+import ray
+import shap
+
+
+
+# Step 1: Create a Custom Strategy to Save Final Parameters
+class SaveModelStrategy(fl.server.strategy.FedAvg):
+    """
+    Custom strategy to save the aggregated model parameters after each round.
+    """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.aggregated_parameters = None
+
+    def aggregate_fit(self, server_round, results, failures):
+        aggregated_parameters_tuple = super().aggregate_fit(server_round, results, failures)
+        
+        if aggregated_parameters_tuple is not None:
+            self.aggregated_parameters = aggregated_parameters_tuple[0]
+            
+        return aggregated_parameters_tuple
+
+print("Custom SaveModelStrategy defined.")
+
+# Step 2: Define and Run the Simulation, followed by SHAP Analysis
+
+# --- 2.1: Define the NEW Strategy instance ---
+save_model_strategy = SaveModelStrategy(
+    fraction_fit=0.2,
+    fraction_evaluate=0.2,
+    min_fit_clients=4,
+    min_evaluate_clients=4,
+    min_available_clients=20,
+    evaluate_fn=get_evaluate_fn_full_metrics((X_test_server, y_test_server)),
+    on_fit_config_fn=fit_config,
+)
+
+# --- 2.2: Run the simulation ---
+print("\n--- Running simulation with SaveModelStrategy to capture final model ---")
+NUM_ROUNDS_FOR_SHAP = 50 
+if ray.is_initialized():
+    ray.shutdown()
+
+history_attack = fl.simulation.start_simulation(
+    client_fn=client_fn,
+    num_clients=20,
+    config=fl.server.ServerConfig(num_rounds=NUM_ROUNDS_FOR_SHAP),
+    strategy=save_model_strategy,
+    client_resources={"num_cpus": 1, "num_gpus": 0.0},
+)
+
+# --- 2.3: Access final parameters and perform SHAP analysis ---
+print("\n--- Generating XAI Explanations with SHAP ---")
+final_parameters = save_model_strategy.aggregated_parameters
+
+if final_parameters is not None:
+    final_weights = fl.common.parameters_to_ndarrays(final_parameters)
+    
+    final_global_model = create_model(input_shape)
+    final_global_model.set_weights(final_weights)
+    print("Final global model loaded with aggregated weights.")
+    
+    background_data = X_train_main[np.random.choice(X_train_main.shape[0], 100, replace=False)]
+    explainer = shap.KernelExplainer(final_global_model.predict, background_data)
+    
+    print("Calculating SHAP values... (this may take a moment)")
+    shap_values = explainer.shap_values(X_test_server)
+    
+    print("Generating SHAP summary plot...")
+    shap.summary_plot(shap_values[0], X_test_server, feature_names=[f'feature_{i}' for i in range(X_test_server.shape[1])])
+else:
+    print("Error: Could not retrieve final model parameters from the strategy.")
+------------------------------
+
+--- Cell 15 matches keywords ---
+print("\n--- Step 14: Running the 'Control' Simulation (No Malicious Clients) ---")
+
+# --- 1. Set the number of malicious clients to zero ---
+NUM_MALICIOUS_CLIENTS_CONTROL = 0
+malicious_client_ids_control = [str(i) for i in range(NUM_MALICIOUS_CLIENTS_CONTROL)]
+
+# --- 2. Redefine the client function for the control experiment ---
+def client_fn_control(cid: str) -> fl.client.Client:
+    (train_data, test_data) = client_partitions[int(cid)]
+    model = create_model(input_shape)
+    
+    # Since there are no malicious IDs, this will always create an HonestFlowerClient
+    if cid in malicious_client_ids_control:
+        return MaliciousFlowerClient(cid, model, train_data, test_data, blockchain, corruption_fraction=0.8).to_client()
+    else:
+        return HonestFlowerClient(cid, model, train_data, test_data, blockchain).to_client()
+
+# --- 3. Run the simulation ---
+# (Using the same strategy and other parameters as before)
+if ray.is_initialized():
+    ray.shutdown()
+
+history_control = fl.simulation.start_simulation(
+    client_fn=client_fn_control,
+    num_clients=20,
+    config=fl.server.ServerConfig(num_rounds=NUM_ROUNDS), # Use the same NUM_ROUNDS
+    strategy=strategy,
+    client_resources={"num_cpus": 1, "num_gpus": 0.0},
+)
+
+print("\n--- Control Simulation Complete ---")
+------------------------------
+
+--- Cell 18 matches keywords ---
+final_parameters = save_model_strategy.aggregated_parameters
+if final_parameters is not None:
+    final_weights = fl.common.parameters_to_ndarrays(final_parameters)
+    final_global_model = create_model(input_shape)
+    final_global_model.set_weights(final_weights)
+
+    # 1. Create a deterministic hash of the model weights
+    model_weights_str = str([w.tolist() for w in final_weights])
+    model_hash = hashlib.sha256(model_weights_str.encode()).hexdigest()
+
+    # 2. Format the hash as a pseudo-IPFS link (CID)
+    ipfs_model_hash = f"ipfs://{model_hash}"
+
+    # 3. Create the log entry
+    new_model_entry = {
+        "version_id": 1,
+        "federated_round": NUM_ROUNDS, # Use the NUM_ROUNDS from your simulation
+        "model_weights_hash_ipfs": ipfs_model_hash,
+        "timestamp": time()
+    }
+    
+    # 4. Add the entry to our simulated ledger
+    df_model_registry = pd.concat([df_model_registry, pd.DataFrame([new_model_entry])], ignore_index=True)
+
+    print("--- Final model logged to the Model Registry ---")
+    display(df_model_registry.head())
+else:
+    print("Error: Could not retrieve final model parameters to log.")
+------------------------------
+
+--- Cell 19 matches keywords ---
+INFERENCE_COUNTER = 0
+
+# Ensure the SHAP explainer is already created from your previous code
+# explainer = shap.KernelExplainer(final_global_model.predict, background_data)
+
+for i in range(len(X_test_server)):
+    INFERENCE_COUNTER += 1
+    instance = X_test_server[i:i+1]
+    
+    # 1. Get prediction
+    prediction_prob = final_global_model.predict(instance, verbose=0)[0][0]
+    prediction_output = f"{{'class': 1, 'prob': {prediction_prob:.4f}}}" if prediction_prob > 0.5 else f"{{'class': 0, 'prob': {prediction_prob:.4f}}}"
+    
+    # 2. Generate hashes
+    input_hash = hashlib.sha256(str(instance).encode()).hexdigest()
+    ipfs_explanation_hash = "N/A"
+    
+    # 3. Generate and save SHAP plot for the first 5 examples
+    if i < 5:
+        shap_values_instance = explainer.shap_values(instance)
+        plot_filename = f"shap_inference_{INFERENCE_COUNTER}.png"
+        
+        # This prevents plots from displaying in the notebook output here
+        plt.figure()
+        shap.force_plot(explainer.expected_value[0], shap_values_instance[0][0], instance[0], feature_names=[f'feature_{j}' for j in range(X_test_server.shape[1])], matplotlib=True, show=False)
+        plt.savefig(plot_filename, bbox_inches='tight')
+        plt.close() # Close the figure to free up memory
+        
+        # Simulate uploading the plot to IPFS
+        ipfs_explanation_hash = f"ipfs://{hashlib.sha256(plot_filename.encode()).hexdigest()}"
+        
+    # 4. Create and log the inference entry
+    new_inference_entry = {
+        "inference_id": INFERENCE_COUNTER,
+        "model_version_used": 1, # From our registry
+        "input_data_hash": input_hash,
+        "prediction_output": prediction_output,
+        "explanation_hash_ipfs": ipfs_explanation_hash,
+        "zk_proof_hash": "N/A", # Will be filled in a later step
+        "timestamp": time()
+    }
+    df_inference_log = pd.concat([df_inference_log, pd.DataFrame([new_inference_entry])], ignore_index=True)
+
+print(f"--- {len(X_test_server)} inferences logged to the Inference Log ---")
+print("Displaying the first 5 logs with links to SHAP explanations:")
+display(df_inference_log.head())
+------------------------------
+
+--- Cell 21 matches keywords ---
+!pip install tf2onnx protobuf
+------------------------------
+
+--- Cell 22 matches keywords ---
+# ==============================================================================
+# Objective 4 & 7: zk-Proof Generation and Overhead Evaluation (Final Corrected Version 2)
+# ==============================================================================
+# This version fixes the 'signatures' attribute error by loading the saved model
+# back from disk before inspecting its metadata for the ONNX conversion.
+
+# --- 5.1: Install dependencies ---
+# Force a protobuf version compatible with flwr and other Kaggle tools
+# !pip install --upgrade "tf2onnx""protobuf"
+print("✅ Dependencies installed/upgraded.")
+
+import os
+import json
+import hashlib
+from time import time
+import tensorflow as tf
+import onnx
+import ezkl
+
+# --- 5.2: Export model to ONNX with a Fixed Batch Size (Robust Method) ---
+onnx_model_path = "/kaggle/working/network.onnx"
+saved_model_dir = "/kaggle/working/tmp_model"
+
+# Save the TensorFlow/Keras model to disk
+tf.saved_model.save(final_global_model, saved_model_dir)
+
+# --- THE FIX IS HERE ---
+# Load the model back from the saved directory. The loaded object is a different
+# type and WILL have the .signatures attribute.
+loaded_model = tf.saved_model.load(saved_model_dir)
+print("Model loaded back from disk to access signatures.")
+
+# Now, we can access the signatures from the 'loaded_model' object
+input_signature = loaded_model.signatures["serving_default"]
+input_tensor_name = list(input_signature.structured_input_signature[1].keys())[0]
+
+# Define the fixed input shape: [batch_size, num_features]
+num_features = X_test_server.shape[1]
+fixed_input_shape = f"1,{num_features}"
+
+print(f"Detected Input Tensor: '{input_tensor_name}' with target shape '[{fixed_input_shape}]'")
+
+# Use the correct arguments for this version of tf2onnx
+# We provide the tensor names and explicitly set their shape.
+input_tensor_full_name = input_tensor_name + ":0"
+input_shape = f"[1,{num_features}]"
+
+!python -m tf2onnx.convert \
+    --saved-model {saved_model_dir} \
+    --output {onnx_model_path} \
+    --opset 13 \
+    --inputs "{input_tensor_full_name}{input_shape}"
+
+
+# Verify that the ONNX file was created before proceeding
+if os.path.exists(onnx_model_path):
+    print(f"✅ Model successfully exported to {onnx_model_path} with a fixed batch size.")
+else:
+    raise RuntimeError(f"ERROR: ONNX file '{onnx_model_path}' was not created. Conversion failed.")
+
+# --- 5.3: Prepare inputs for EZKL ---
+input_instance = X_test_server[0:1]
+input_json_path = "input.json"
+witness_path = "witness.json"
+settings_path = "settings.json"
+input_data = {"input_data": input_instance.tolist()}
+with open(input_json_path, 'w') as f:
+    json.dump(input_data, f)
+
+# --- 5.4: Run UPDATED EZKL Workflow & Timing ---
+print("\n--- Starting EZKL Proof Generation (Modern API) ---")
+pk_path = "test.pk"
+vk_path = "test.vk"
+proof_path = "test.pf"
+compiled_model_path = "network.compiled"
+
+# 1. Generate settings
+ezkl.gen_settings(onnx_model_path, settings_path)
+
+# 2. Calibrate settings
+ezkl.calibrate_settings(input_json_path, onnx_model_path, settings_path, "resources")
+print("Settings calibrated.")
+
+# 3. Compile the model
+t_start_compile = time()
+ezkl.compile_circuit(onnx_model_path, compiled_model_path, settings_path)
+t_end_compile = time()
+compile_time = t_end_compile - t_start_compile
+print(f"Compile Time: {compile_time:.4f}s")
+
+# 4. Generate the Witness file
+ezkl.gen_witness(input_json_path, compiled_model_path, witness_path)
+print("Witness generated.")
+
+# 5. Setup
+t_start_setup = time()
+ezkl.setup(compiled_model_path, vk_path, pk_path)
+t_end_setup = time()
+setup_time = t_end_setup - t_start_setup
+
+# 6. Generate Proof
+t_start_prove = time()
+ezkl.prove(witness_path, compiled_model_path, pk_path, proof_path, "poseidon")
+t_end_prove = time()
+proof_latency = t_end_prove - t_start_prove
+
+# 7. Verify Proof
+t_start_verify = time()
+assert ezkl.verify(proof_path, settings_path, vk_path)
+t_end_verify = time()
+verify_latency = t_end_verify - t_start_verify
+
+# --- 5.5: Collect and Display Metrics ---
+proof_size_kb = os.path.getsize(proof_path) / 1024
+with open(proof_path, 'rb') as f:
+    proof_hash = hashlib.sha256(f.read()).hexdigest()
+
+print("\n--- zk-Proof Performance Metrics ---")
+print(f"One-time Compile Time: {compile_time:.4f}s")
+print(f"One-time Setup Time: {setup_time:.4f}s")
+print(f"Proof Generation Latency: {proof_latency:.4f}s")
+print(f"Proof Verification Latency: {verify_latency:.4f}s")
+print(f"Proof Size: {proof_size_kb:.2f} KB")
+print(f"Proof Hash: {proof_hash}")
+
+# Now, update the first inference log with the actual proof hash
+df_inference_log.loc[df_inference_log['inference_id'] == 1, 'zk_proof_hash'] = proof_hash
+print("\n--- Updated Inference Log with zk-Proof Hash ---")
+display(df_inference_log.head())
+------------------------------
+
+--- Cell 23 matches keywords ---
+# ==============================================================================
+# Fix ONNX Dynamic Dimensions + Run EZKL
+# ==============================================================================
+!pip install onnx ezkl
+import onnx
+import ezkl
+import os
+import tensorflow as tf
+import numpy as np
+import pandas as pd
+import json
+import hashlib
+from time import time
+import traceback
+
+# Paths
+onnx_model_path = "/kaggle/working/network.onnx"
+onnx_fixed_path = "/kaggle/working/network_fixed.onnx"
+
+print("="*70)
+print("STEP 1: INSPECT AND FIX ONNX MODEL")
+print("="*70)
+
+# Load the ONNX model
+model = onnx.load(onnx_model_path)
+
+# Check current dimensions
+print("\nOriginal ONNX Input:")
+for inp in model.graph.input:
+    print(f"  Name: {inp.name}")
+    dims = []
+    for d in inp.type.tensor_type.shape.dim:
+        if d.dim_value:
+            dims.append(d.dim_value)
+        elif d.dim_param:
+            dims.append(f"<{d.dim_param}>")  # Dynamic dimension
+        else:
+            dims.append("?")
+    print(f"  Shape: {dims}")
+
+# Fix dynamic dimensions
+print("\nFixing dynamic dimensions...")
+for inp in model.graph.input:
+    shape = inp.type.tensor_type.shape
+    for i, dim in enumerate(shape.dim):
+        if dim.dim_param or dim.dim_value == 0:
+            # Set batch dimension to 1
+            if i == 0:
+                print(f"  Setting dimension {i} to 1 (was: {dim.dim_param or 'unknown'})")
+                dim.dim_value = 1
+                dim.ClearField('dim_param')
+
+# Save fixed model
+onnx.save(model, onnx_fixed_path)
+print(f"✅ Fixed model saved to {onnx_fixed_path}")
+
+# Verify the fix
+model_fixed = onnx.load(onnx_fixed_path)
+print("\nFixed ONNX Input:")
+for inp in model_fixed.graph.input:
+    print(f"  Name: {inp.name}")
+    dims = [d.dim_value for d in inp.type.tensor_type.shape.dim]
+    print(f"  Shape: {dims}")
+    
+    # Verify no dynamic dimensions remain
+    if any(d == 0 for d in dims):
+        raise ValueError("❌ Still has dynamic dimensions!")
+
+print("✅ All dimensions are fixed!\n")
+
+# ==============================================================================
+print("="*70)
+print("STEP 2: PREPARE INPUT DATA")
+print("="*70)
+
+# Get the input shape from fixed model
+input_shape = [d.dim_value for d in model_fixed.graph.input[0].type.tensor_type.shape.dim]
+batch_size, num_features = input_shape[0], input_shape[1]
+print(f"Expected input shape: [{batch_size}, {num_features}]")
+
+# Create or use existing test data
+try:
+    input_instance = X_test_server[0:1]
+    print(f"✅ Using existing test data: {input_instance.shape}")
+except NameError:
+    input_instance = np.random.rand(1, num_features).astype(np.float32)
+    print(f"⚠️  Using random test data: {input_instance.shape}")
+
+# Prepare input JSON
+input_json_path = "input.json"
+input_data = {"input_data": input_instance.tolist()}
+
+with open(input_json_path, 'w') as f:
+    json.dump(input_data, f)
+
+print(f"✅ Input JSON created")
+print(f"   Sample: {input_instance[0][:3]}...\n")
+
+# ==============================================================================
+print("="*70)
+print("STEP 3: RUN EZKL WORKFLOW")
+print("="*70)
+
+witness_path = "witness.json"
+settings_path = "settings.json"
+pk_path = "test.pk"
+vk_path = "test.vk"
+proof_path = "test_proof.json"
+compiled_model_path = "network.compiled"
+srs_path = "kzg.srs"
+
+metrics = {}
+
+try:
+    # (1) Generate settings
+    print("\n[1/8] Generating settings...")
+    ezkl.gen_settings(onnx_fixed_path, settings_path)
+    print("✅ Settings generated")
+    
+    # (2) Calibrate settings
+    print("[2/8] Calibrating settings...")
+    ezkl.calibrate_settings(input_json_path, onnx_fixed_path, settings_path, "resources")
+    print("✅ Settings calibrated")
+    
+    # Load settings to check logrows
+    with open(settings_path) as f:
+        settings_json = json.load(f)
+    logrows = settings_json.get("run_args", {}).get("logrows", 17)
+    print(f"    Logrows: {logrows}")
+    
+    # (3) Compile circuit
+    print("[3/8] Compiling circuit...")
+    t_start = time()
+    ezkl.compile_circuit(onnx_fixed_path, compiled_model_path, settings_path)
+    metrics['compile_time'] = time() - t_start
+    print(f"✅ Circuit compiled ({metrics['compile_time']:.4f}s)")
+    
+    # (4) Generate SRS
+    print("[4/8] Generating SRS...")
+    try:
+        ezkl.gen_srs(srs_path, logrows)
+        print("✅ SRS generated")
+        use_srs = True
+    except Exception as e:
+        print(f"⚠️  SRS generation skipped: {e}")
+        use_srs = False
+    
+    # (5) Generate witness
+    print("[5/8] Generating witness...")
+    ezkl.gen_witness(input_json_path, compiled_model_path, witness_path)
+    print("✅ Witness generated")
+    
+    # (6) Setup
+    print("[6/8] Running setup (this may take time)...")
+    t_start = time()
+    if use_srs:
+        try:
+            ezkl.setup(compiled_model_path, vk_path, pk_path, srs_path=srs_path)
+        except TypeError:
+            ezkl.setup(compiled_model_path, vk_path, pk_path)
+    else:
+        ezkl.setup(compiled_model_path, vk_path, pk_path)
+    metrics['setup_time'] = time() - t_start
+    print(f"✅ Setup completed ({metrics['setup_time']:.4f}s)")
+    
+    # (7) Generate proof
+    print("[7/8] Generating proof...")
+    t_start = time()
+    
+    # Try different proof generation signatures for compatibility
+    try:
+        if use_srs:
+            ezkl.prove(witness_path, compiled_model_path, pk_path, proof_path, srs_path=srs_path)
+        else:
+            ezkl.prove(witness_path, compiled_model_path, pk_path, proof_path)
+    except (TypeError, ValueError) as e:
+        print(f"   Trying alternate prove signature... ({e})")
+        # Some EZKL versions don't need the transcript type parameter
+        ezkl.prove(witness_path, compiled_model_path, pk_path, proof_path)
+    
+    metrics['proof_time'] = time() - t_start
+    print(f"✅ Proof generated ({metrics['proof_time']:.4f}s)")
+    
+    # (8) Verify proof
+    print("[8/8] Verifying proof...")
+    t_start = time()
+    if use_srs:
+        try:
+            is_valid = ezkl.verify(proof_path, settings_path, vk_path, srs_path=srs_path)
+        except TypeError:
+            is_valid = ezkl.verify(proof_path, settings_path, vk_path)
+    else:
+        is_valid = ezkl.verify(proof_path, settings_path, vk_path)
+    metrics['verify_time'] = time() - t_start
+    
+    if is_valid:
+        print(f"✅ Proof VERIFIED ({metrics['verify_time']:.4f}s)")
+    else:
+        print("❌ Proof verification FAILED")
+    
+    # Calculate metrics
+    metrics['proof_size_kb'] = os.path.getsize(proof_path) / 1024
+    with open(proof_path, 'rb') as f:
+        metrics['proof_hash'] = hashlib.sha256(f.read()).hexdigest()
+    
+    # Display results
+    print("\n" + "="*70)
+    print("ZK-PROOF PERFORMANCE METRICS")
+    print("="*70)
+    print(f"Compile Time:          {metrics['compile_time']:>10.4f}s  (one-time)")
+    print(f"Setup Time:            {metrics['setup_time']:>10.4f}s  (one-time)")
+    print(f"Proof Generation:      {metrics['proof_time']:>10.4f}s  (per inference)")
+    print(f"Proof Verification:    {metrics['verify_time']:>10.4f}s  (per inference)")
+    print(f"Proof Size:            {metrics['proof_size_kb']:>10.2f} KB")
+    print(f"Proof Valid:           {str(is_valid):>10}")
+    print(f"Proof Hash:            {metrics['proof_hash'][:32]}...")
+    print("="*70)
+    
+    # Summary for paper
+    print("\n📊 SUMMARY FOR RESEARCH PAPER:")
+    print(f"   • Proof generation overhead: {metrics['proof_time']:.2f}s")
+    print(f"   • Proof verification time: {metrics['verify_time']:.2f}s")
+    print(f"   • Proof size: {metrics['proof_size_kb']:.2f} KB")
+    print(f"   • Setup cost (one-time): {metrics['setup_time']:.2f}s")
+    
+    # Update inference log if it exists
+    try:
+        df_inference_log.loc[df_inference_log['inference_id'] == 1, 'zk_proof_hash'] = metrics['proof_hash']
+        print("\n✅ Updated inference log")
+        display(df_inference_log.head())
+    except NameError:
+        df_inference_log = pd.DataFrame({
+            'inference_id': [1],
+            'timestamp': [pd.Timestamp.now()],
+            'zk_proof_hash': [metrics['proof_hash']]
+        })
+        print("\n✅ Created inference log")
+        display(df_inference_log)
+    
+except Exception as e:
+    print(f"\n❌ EZKL workflow failed")
+    print(f"Error: {type(e).__name__}: {str(e)}")
+    print("\nFull traceback:")
+    traceback.print_exc()
+    
+    print("\n" + "="*70)
+    print("DEBUGGING INFO:")
+    print("="*70)
+    print(f"1. Check if files exist:")
+    for fname in [onnx_fixed_path, input_json_path, settings_path, witness_path]:
+        exists = "✓" if os.path.exists(fname) else "✗"
+        print(f"   {exists} {fname}")
+    
+    if os.path.exists(settings_path):
+        print(f"\n2. Settings content:")
+        with open(settings_path) as f:
+            print(json.dumps(json.load(f), indent=2)[:500])
+    
+    print("="*70)
+------------------------------
+
+--- Cell 24 matches keywords ---
+# Choose a specific patient from the test set to explain
+patient_index = 0  # Explain the first patient's prediction
+
+# Create the force plot
+print(f"\\n--- Generating SHAP Force Plot for Patient {patient_index} ---")
+shap.force_plot(
+    explainer.expected_value[0],
+    shap_values[0][patient_index],
+    X_test_server[patient_index],
+    feature_names=[f'feature_{i}' for i in range(X_test_server.shape[1])],
+    matplotlib=True,
+    show=False
+)
+plt.title(f"SHAP Force Plot for a Single Patient Prediction", fontsize=14)
+plt.savefig("shap_force_plot.png", bbox_inches='tight')
+plt.show()
+------------------------------
+
+--- Cell 25 matches keywords ---
+# --- Create ZKP Overhead Bar Chart ---
+zkp_metrics = {
+    'One-Time Setup': metrics['setup_time'],
+    'Proof Generation': metrics['proof_time'],
+    'Proof Verification': metrics['verify_time']
+}
+
+fig, ax = plt.subplots(figsize=(8, 6))
+bars = ax.bar(zkp_metrics.keys(), zkp_metrics.values(), color=['skyblue', 'salmon', 'lightgreen'])
+ax.set_ylabel('Time (seconds)')
+ax.set_title('ZK-Proof Performance Overhead', fontsize=16)
+ax.set_yscale('log') # Use a logarithmic scale to see the small verification time clearly
+ax.bar_label(bars, fmt='%.4f')
+
+plt.savefig("zkp_overhead_chart.png")
+plt.show()
+------------------------------

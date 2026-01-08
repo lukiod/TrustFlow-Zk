@@ -4,3 +4,8 @@ pandas
 numpy
 scikit-learn
 matplotlib
+shap
+tf2onnx
+protobuf
+onnx
+ezkl
